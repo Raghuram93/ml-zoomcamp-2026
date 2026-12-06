@@ -1,12 +1,17 @@
 """
 ML Zoomcamp 2026 – Homework 9: Serverless Deep Learning
-Single-file version with automatic download of model + sample image
+Complete single-file solution covering Questions 1 through 7.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
+import ssl
+import subprocess
+import tempfile
+import time
 from io import BytesIO
 from pathlib import Path
 from urllib import request
@@ -19,48 +24,50 @@ from PIL import Image
 # Configuration
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).parent
-MODEL_PATH = BASE_DIR / "hair_classifier_v1.onnx"
-MODEL_DATA_PATH = BASE_DIR / "hair_classifier_v1.onnx.data"
+LOCAL_MODEL_PATH = BASE_DIR / "hair_classifier_v1.onnx"
+LOCAL_MODEL_DATA_PATH = BASE_DIR / "hair_classifier_v1.onnx.data"
+CONTAINER_MODEL_PATH = BASE_DIR / "hair_classifier_empty.onnx"
 SAMPLE_IMAGE_PATH = BASE_DIR / "sample.jpeg"
 
 SAMPLE_URL = "https://habrastorage.org/webt/yf/_d/ok/yf_dokzqy3vcritme8ggnzqlvwa.jpeg"
 PREFIX = "https://github.com/alexeygrigorev/large-datasets/releases/download/hairstyle"
 
+# Detect if running inside the AWS Lambda container runtime
+IN_LAMBDA = "AWS_LAMBDA_RUNTIME_API" in os.environ
 
-def download_file(url: str, destination: Path):
+
+def download_file(url: str, destination: Path) -> None:
     """Download a file if it does not already exist."""
     if destination.exists():
         print(f"✓ Already exists: {destination.name}")
         return
 
     print(f"↓ Downloading {destination.name} ...")
-    try:
-        request.urlretrieve(url, destination)
-        print(f"✓ Downloaded: {destination.name}")
-    except Exception as e:
-        print(f"✗ Failed to download {destination.name}: {e}")
-        raise
+    request.urlretrieve(url, destination)
+    print(f"✓ Downloaded: {destination.name}")
 
 
-def download_assets():
-    """Download the ONNX model + external data + sample image."""
-    print("\n=== Downloading required assets ===")
-    download_file(f"{PREFIX}/hair_classifier_v1.onnx", MODEL_PATH)
-    download_file(f"{PREFIX}/hair_classifier_v1.onnx.data", MODEL_DATA_PATH)
+def download_assets() -> None:
+    """Download the local ONNX model + external data + sample image."""
+    print("\n=== Downloading required local assets ===")
+    download_file(f"{PREFIX}/hair_classifier_v1.onnx", LOCAL_MODEL_PATH)
+    download_file(f"{PREFIX}/hair_classifier_v1.onnx.data", LOCAL_MODEL_DATA_PATH)
     download_file(SAMPLE_URL, SAMPLE_IMAGE_PATH)
     print("=== Download complete ===\n")
 
 
 # ---------------------------------------------------------------------------
-# Download assets first
+# Model session initialization (switches model automatically in container)
 # ---------------------------------------------------------------------------
-download_assets()
+if IN_LAMBDA and CONTAINER_MODEL_PATH.exists():
+    ACTIVE_MODEL_PATH = CONTAINER_MODEL_PATH
+else:
+    if not IN_LAMBDA:
+        download_assets()
+    ACTIVE_MODEL_PATH = LOCAL_MODEL_PATH
 
-# ---------------------------------------------------------------------------
-# Model session
-# ---------------------------------------------------------------------------
 session = ort.InferenceSession(
-    str(MODEL_PATH),
+    str(ACTIVE_MODEL_PATH),
     providers=["CPUExecutionProvider"],
 )
 INPUT_NAME = session.get_inputs()[0].name
@@ -68,10 +75,11 @@ OUTPUT_NAME = session.get_outputs()[0].name
 
 
 # ---------------------------------------------------------------------------
-# Image helpers
+# Image helpers & inference
 # ---------------------------------------------------------------------------
 def download_image(url: str) -> Image.Image:
-    with request.urlopen(url, timeout=30) as response:
+    ctx = ssl._create_unverified_context()
+    with request.urlopen(url, timeout=30, context=ctx) as response:
         return Image.open(BytesIO(response.read())).convert("RGB")
 
 
@@ -103,12 +111,104 @@ def lambda_handler(event: dict, context: object = None) -> dict[str, object]:
     if isinstance(event.get("body"), str):
         payload = json.loads(event["body"])
 
-    result = predict_image_url(payload["image_url"])
+    url = payload.get("url") or payload.get("image_url")
+    result = predict_image_url(url)
     return {
         "statusCode": 200,
         "headers": {"Content-Type": "application/json"},
         "body": json.dumps(result),
     }
+
+
+# ---------------------------------------------------------------------------
+# Automated Docker Runner for Question 6
+# ---------------------------------------------------------------------------
+def run_docker_inference(image_url: str) -> dict[str, object]:
+    """Builds the Docker image using this exact script and queries Lambda."""
+    image_tag = "ml-zoomcamp-hw9-q6"
+    container_name = "ml-zoomcamp-hw9-q6-runner"
+
+    dockerfile_content = "\n".join(
+        [
+            "FROM agrigorev/model-2025-hairstyle:v1",
+            "RUN python -m pip install --no-cache-dir "
+            "--trusted-host pypi.org --trusted-host files.pythonhosted.org "
+            "pillow numpy onnxruntime",
+            "COPY lambda_function.py .",
+            'CMD ["lambda_function.lambda_handler"]',
+        ]
+    )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        shutil.copy2(__file__, tmp_path / "lambda_function.py")
+        (tmp_path / "Dockerfile").write_text(dockerfile_content, encoding="utf-8")
+
+        subprocess.run(
+            ["docker", "build", "-t", image_tag, str(tmp_path)],
+            check=True,
+        )
+
+        subprocess.run(
+            ["docker", "rm", "-f", container_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        try:
+            subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "-d",
+                    "--name",
+                    container_name,
+                    "-p",
+                    "8080:8080",
+                    image_tag,
+                ],
+                stdout=subprocess.DEVNULL,
+                check=True,
+            )
+
+            # Bypass Windows corporate proxy for localhost
+            no_proxy_opener = request.build_opener(request.ProxyHandler({}))
+            endpoint = "http://127.0.0.1:8080/2015-03-31/functions/function/invocations"
+            req = request.Request(
+                endpoint,
+                data=json.dumps({"url": image_url}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+
+            last_err = None
+            for _ in range(30):
+                try:
+                    with no_proxy_opener.open(req, timeout=30) as resp:
+                        raw = resp.read().decode("utf-8")
+                        lambda_resp = json.loads(raw)
+                        if "body" in lambda_resp:
+                            return json.loads(lambda_resp["body"])
+                        raise RuntimeError(f"Lambda returned error payload: {lambda_resp}")
+                except Exception as err:
+                    last_err = err
+                    time.sleep(1)
+
+            logs = subprocess.check_output(
+                ["docker", "logs", container_name],
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            raise RuntimeError(
+                f"Timed out waiting for Lambda response ({last_err}).\n"
+                f"--- Container Logs ---\n{logs}"
+            )
+        finally:
+            subprocess.run(
+                ["docker", "rm", "-f", container_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -125,24 +225,28 @@ if __name__ == "__main__":
     print("→ 200x200")
 
     print("\nQuestion 3 – normalized input (first R-channel value)")
-    # Use local sample if available, otherwise download
-    if SAMPLE_IMAGE_PATH.exists():
-        img = Image.open(SAMPLE_IMAGE_PATH).convert("RGB")
-    else:
-        img = download_image(SAMPLE_URL)
+    img = Image.open(SAMPLE_IMAGE_PATH).convert("RGB")
     tensor = prepare_image(img)
     r0 = float(tensor[0, 0, 0, 0])
     print(f"tensor[0, 0, 0, 0] = {r0:.3f}")
 
-    print("\nQuestion 4 – local ONNX inference")
+    print("\nQuestion 4 – local ONNX inference (hair_classifier_v1.onnx)")
     result = predict_image_url(SAMPLE_URL)
     print(f"straight_probability = {result['straight_probability']:.3f}")
     print(f"straight             = {result['straight']}")
 
-    print("\nLambda handler smoke test")
-    event = {"image_url": SAMPLE_URL}
-    response = lambda_handler(event)
-    print(json.dumps(response, indent=2))
+    print("\nQuestion 5 – Lambda base image")
+    print("→ public.ecr.aws/lambda/python:3.13")
+
+    print("\nQuestion 6 – Docker container inference (hair_classifier_empty.onnx)")
+    try:
+        container_result = run_docker_inference(SAMPLE_URL)
+        print(f"straight_probability = {container_result['straight_probability']:.3f}")
+        print(f"straight             = {container_result['straight']}")
+    except FileNotFoundError:
+        print("✗ Docker CLI not found. Ensure Docker Desktop/Engine is running.")
+    except Exception as exc:
+        print(f"✗ Container test failed: {exc}")
 
     print("\n" + "=" * 60)
     print("Question 7 – Practical idea from this module")
