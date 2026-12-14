@@ -14,7 +14,7 @@ ANSWERS = {
     "Q6": "9696",
     "Q7": "app: subscription",
     "Q8": "3",
-    "Q9": "0.993",
+    "Q9": "Using kind (kind load docker-image) lets you validate full Kubernetes manifests—including resource limits, health probes, services, and autoscalers—locally against a real Kubernetes API server before pushing images to a remote registry or cloud cluster.",
 }
 
 DEPLOYMENT_YAML = """apiVersion: apps/v1
