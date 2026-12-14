@@ -14,6 +14,7 @@ ANSWERS = {
     "Q6": "9696",
     "Q7": "app: subscription",
     "Q8": "3",
+    "Q9": "0.993",
 }
 
 DEPLOYMENT_YAML = """apiVersion: apps/v1
